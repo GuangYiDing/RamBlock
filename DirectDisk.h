@@ -15,9 +15,22 @@
 #include "SeedDisk.h"
 #include "PersistOverlay.h"
 
+// Long changed runs of a read fan out over extra stage buffers (each stagePages pages): when the Store has
+// `bool readv(const DirectRun *runs, unsigned count)`, a run that fills the stage and is followed by more changed pages goes out together
+// with up to `extraCount` (at most kDirectMaxExtra) further runs in one call, which ShengUfs keeps in flight together, and the runs are
+// then copied in order. Without readv or extra stages every run is read on its own.
+struct DirectRun { uint64_t block; uint32_t count; uint8_t *dst; };
+static constexpr unsigned kDirectMaxExtra = 7;
+template<class T> struct DirectHasReadv {
+  template<class U> static char test(decltype(&U::readv));
+  template<class U> static long test(...);
+  static constexpr bool value = sizeof(test<T>(nullptr)) == 1;
+};
+
 template<class Seed, class Store, class Buf, class Commit>
-static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
-                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
+static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
+                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
+                             bool *storeError, Commit &commit)
 {
   static const uint8_t zero[4096] = {};
   *storeError = false;
@@ -31,6 +44,34 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
       if (ov.has(index)) {
         uint32_t n = 1;
         while (n < stagePages && index + n <= lastIndex && ov.has(index + n)) ++n;
+        if constexpr (DirectHasReadv<Store>::value) {
+          if (extra && extraCount && n == stagePages && index + n <= lastIndex && ov.has(index + n)) {
+            const unsigned most = 1 + (extraCount < kDirectMaxExtra ? extraCount : kDirectMaxExtra);
+            DirectRun runs[1 + kDirectMaxExtra];
+            unsigned count = 0;
+            uint64_t next = index + n;
+            runs[count++] = {persist::pageBlock(ov.pages, index), n, stage};
+            while (count < most && next <= lastIndex && ov.has(next)) {
+              uint32_t m = 1;
+              while (m < stagePages && next + m <= lastIndex && ov.has(next + m)) ++m;
+              runs[count] = {persist::pageBlock(ov.pages, next), m, extra[count - 1]};
+              ++count;
+              next += m;
+            }
+            if (!store.readv(runs, count)) { *storeError = true; break; }
+            bool shortCopy = false;
+            for (unsigned k = 0; k < count && !shortCopy; ++k) {
+              const uint64_t from = k == 0 ? skip : 0;
+              uint64_t avail = (uint64_t) runs[k].count * 4096 - from;
+              if (avail > length - done) avail = length - done;
+              const uint64_t got = buf.copy(done, runs[k].dst + from, avail);
+              done += got;
+              shortCopy = got != avail;
+            }
+            if (shortCopy) break;
+            continue;
+          }
+        }
         if (!store.read(persist::pageBlock(ov.pages, index), n, stage)) { *storeError = true; break; }
         uint64_t avail = (uint64_t) n * 4096 - skip;
         if (avail > length - done) avail = length - done;
@@ -70,6 +111,13 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
   return done;
 }
 
+template<class Seed, class Store, class Buf, class Commit>
+static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages, bool write,
+                             uint64_t offset, uint64_t length, Buf &buf, bool *storeError, Commit &commit)
+{
+  return directDiskIO(seed, ov, store, stage, stagePages, nullptr, 0, write, offset, length, buf, storeError, commit);
+}
+
 template<class Store> struct DirectCommit {
   persist::Overlay &ov; Store &store;
   bool operator()(uint64_t index, uint32_t count) { return ov.commitRun(store, index, count); }
@@ -80,4 +128,12 @@ static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &stor
 {
   DirectCommit<Store> commit = {ov, store};
   return directDiskIO(seed, ov, store, stage, stagePages, write, offset, length, buf, storeError, commit);
+}
+template<class Seed, class Store, class Buf>
+static uint64_t directDiskIO(const Seed &seed, persist::Overlay &ov, Store &store, uint8_t *stage, uint32_t stagePages,
+                             uint8_t *const *extra, unsigned extraCount, bool write, uint64_t offset, uint64_t length, Buf &buf,
+                             bool *storeError)
+{
+  DirectCommit<Store> commit = {ov, store};
+  return directDiskIO(seed, ov, store, stage, stagePages, extra, extraCount, write, offset, length, buf, storeError, commit);
 }

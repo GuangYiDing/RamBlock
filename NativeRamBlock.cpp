@@ -2,6 +2,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -41,6 +42,9 @@ uint8_t native_ram_block_seed_sha256[32];
 unsigned native_ufs_store_mode(void) __attribute__((weak_import));
 int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
 int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+// Several runs of the store window at once (ShengUfs keeps them in flight together); its layout is ShengUfs's NativeUfsStoreRun.
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) __attribute__((weak_import));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
 int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
@@ -78,14 +82,16 @@ class NativeRamBlock : public IOBlockStorageDevice {
   uint8_t seedHash[32] = {};
   persist::Overlay overlay;
   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
-  static constexpr uint32_t kStagePages = 32;
+  static constexpr uint32_t kStagePages = 64;
   // Direct mode runs requests concurrently; only a request's own state is unshared:
   //  - a staging buffer from the pool (stage is its first entry), taken for the request;
   //  - a write holds its page range (writes to the same pages never overlap; a partial page is read, merged and written back) and the
   //    flush lock shared; a flush holds it exclusive, so every bit it writes names a page the sync before it made durable;
   //  - bitLock serializes Overlay::commitRun (bits, their bitmap blocks in write through, the dirty marks) and the flush timer state.
   // Lock order: page range, flush lock, bitLock; flushMutex before the flush lock. Reads take none of them.
-  static constexpr uint32_t kStagePool = 8, kRanges = 16;
+  static constexpr uint32_t kStagePool = 16, kRanges = 32;
+  static constexpr uint64_t kMaxTransferBytes = 4ull << 20;   // the request size published to IOBlockStorageDriver
+  static constexpr unsigned kReadExtra = 3;   // extra stage buffers one read may borrow: 4 store runs in flight (ShengUfs kReadPipe)
   uint8_t *stagePool[kStagePool] = {};
   uint32_t stageFree = 0, stageCount = 0;
   IOLock *poolLock = nullptr, *rangeLock = nullptr, *bitLock = nullptr, *flushMutex = nullptr;
@@ -107,6 +113,17 @@ class NativeRamBlock : public IOBlockStorageDevice {
   struct StoreOps {
     bool cached = false;
     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
+    bool readv(const DirectRun *runs, unsigned count) {
+      if (!&native_ufs_store_readv || count > 1 + kDirectMaxExtra) {
+        for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
+        return true;
+      }
+      NativeUfsStoreRun out[1 + kDirectMaxExtra];
+      uint32_t blocks = 0;
+      for (unsigned k = 0; k < count; ++k) { out[k] = {runs[k].block, runs[k].count, runs[k].dst}; blocks += runs[k].count; }
+      __atomic_fetch_add(&native_data_persist_loaded, blocks, __ATOMIC_RELAXED);
+      return native_ufs_store_readv(out, count) != 0;
+    }
     bool write(uint64_t b, uint32_t n, const void *s) { return cached ? native_ufs_store_write_cached(b, n, s) : native_ufs_store_write(b, n, s); }
     bool sync() { return native_ufs_store_sync(); }
   };
@@ -164,6 +181,18 @@ class NativeRamBlock : public IOBlockStorageDevice {
     stageFree &= ~(1u << k);
     IOLockUnlock(poolLock);
     return stagePool[k];
+  }
+  // A stage buffer only when one is free now (the extra stages of a read: a reader must not wait for buffers other readers hold).
+  uint8_t *tryTakeStage() {
+    IOLockLock(poolLock);
+    uint8_t *buffer = nullptr;
+    if (stageFree) {
+      const unsigned k = static_cast<unsigned>(__builtin_ctz(stageFree));
+      stageFree &= ~(1u << k);
+      buffer = stagePool[k];
+    }
+    IOLockUnlock(poolLock);
+    return buffer;
   }
   void giveStage(uint8_t *buffer) {
     IOLockLock(poolLock);
@@ -428,6 +457,17 @@ bool NativeRamBlock::start(IOService *provider)
   }
   OSSafeReleaseNULL(medium);
   OSSafeReleaseNULL(characteristics);
+  // Transfer limits for IOBlockStorageDriver, which otherwise splits every request into 256 blocks (128 KiB): each piece pays the
+  // storage stack, the gate and a store command of its own. This device copies through its stage buffers and never DMAs from the
+  // caller's memory, so 4 MiB requests in any number of segments are fine; the store still sees runs of at most kStagePages pages.
+  static const struct { const char *key; uint64_t value; } kLimits[] = {
+    {kIOMaximumBlockCountReadKey, kMaxTransferBytes / 512}, {kIOMaximumBlockCountWriteKey, kMaxTransferBytes / 512},
+    {kIOMaximumByteCountReadKey, kMaxTransferBytes}, {kIOMaximumByteCountWriteKey, kMaxTransferBytes},
+    {kIOMaximumSegmentCountReadKey, kMaxTransferBytes / 4096}, {kIOMaximumSegmentCountWriteKey, kMaxTransferBytes / 4096},
+  };
+  for (const auto &limit : kLimits) {
+    if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
+  }
   online = true;
   native_ram_block_ready = 1;
   registerService();
@@ -568,8 +608,19 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
   StoreOps store; store.cached = writeBack;
   BitCommit commit = {this, store};
   bool storeError = false;
-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit)
-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, write, offset, bytes, bops, &storeError, commit);
+  // A read longer than one stage may borrow up to kReadExtra more for ShengUfs's pipelined store reads (DirectDisk.h readv).
+  uint8_t *extra[kReadExtra] = {};
+  unsigned extraCount = 0;
+  if (!write && bytes > (uint64_t) kStagePages * 4096) {
+    while (extraCount < kReadExtra && (uint64_t) (extraCount + 1) * kStagePages * 4096 < bytes) {
+      uint8_t *more = tryTakeStage();
+      if (!more) break;
+      extra[extraCount++] = more;
+    }
+  }
+  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
+                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
+  for (unsigned k = 0; k < extraCount; ++k) giveStage(extra[k]);
   if (storeError) {
     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
     native_data_persist_state = 5;
