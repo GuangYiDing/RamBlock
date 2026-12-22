@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#ifndef RAMBLOCK_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOStorageDeviceCharacteristics.h>
@@ -18,17 +19,29 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#endif
 #if XNU_TARGET_OS_OSX
 #include "StorageProtocol.h"
 #endif
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
+#include "VirtualGPT.h"
+
+// Boards that link all nine hooks into their kernel can require them at link
+// time, avoiding Mach-O weak imports. Other kernels keep optional providers.
+#if defined(RAMBLOCK_REQUIRE_PROVIDERS) && RAMBLOCK_REQUIRE_PROVIDERS
+#define RAMBLOCK_IMPORT
+#define RAMBLOCK_HAS(fn) true
+#else
+#define RAMBLOCK_IMPORT __attribute__((weak_import))
+#define RAMBLOCK_HAS(fn) (&fn != nullptr)
+#endif
 
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
 // The kernel's release of loader memory (payload-addon-release.patch); absent in a kernel without it.
-bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) __attribute__((weak_import));
+bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) RAMBLOCK_IMPORT;
 void IODTFreeLoaderInfo(const char *, void *, int);
 int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
 volatile uint32_t native_ram_block_ready = 0;
@@ -40,23 +53,25 @@ volatile uint64_t native_ram_block_resident_bytes = 0;
 volatile uint32_t native_ram_block_sparse = 0;
 volatile uint32_t native_ram_block_seed_released = 0;   // pages of the loader's packed seed returned to the VM
 uint8_t native_ram_block_seed_sha256[32];
-// Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
+// Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). By default a build
 // without the provider keeps the volatile disk.
-unsigned native_ufs_store_mode(void) __attribute__((weak_import));
-int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak_import));
-int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak_import));
+unsigned native_ufs_store_mode(void) RAMBLOCK_IMPORT;
+int native_ufs_store_open(uint64_t, uint64_t *, const char **) RAMBLOCK_IMPORT;
+int native_ufs_store_read(uint64_t, uint32_t, void *) RAMBLOCK_IMPORT;
 // Several runs of the store window at once (ShengUfs keeps them in flight together); its layout is ShengUfs's NativeUfsStoreRun.
 struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
-int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) __attribute__((weak_import));
-int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
+int native_ufs_store_readv(const NativeUfsStoreRun *, uint32_t) RAMBLOCK_IMPORT;
+int native_ufs_store_write(uint64_t, uint32_t, const void *) RAMBLOCK_IMPORT;
 // Write without forced unit access (the device's write cache may hold it until native_ufs_store_sync). Present: write back.
-int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak_import));
-int native_ufs_store_sync(void) __attribute__((weak_import));
-unsigned native_ufs_store_gpt_check(void) __attribute__((weak_import));
+int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) RAMBLOCK_IMPORT;
+int native_ufs_store_sync(void) RAMBLOCK_IMPORT;
+unsigned native_ufs_store_gpt_check(void) RAMBLOCK_IMPORT;
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh (Install and boot), 4 refused/failed, 5 degraded after an I/O
 // error, 6 resumed read-only (probe), 7 kept: the store holds no Data of this seed and no reset was asked, so it is left untouched and
 // this boot's Data runs from the seed alone (header: why). header: persist::checkHeader result.
-volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff;
+volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9;
+// Physical GPT before store open, at window validation and after overlay open. 0xff means not checked.
+volatile uint32_t native_data_persist_gpt = 0xff, native_data_persist_gpt_window = 0xff, native_data_persist_gpt_after = 0xff;
 // Data disk I/O, in mach_absolute_time ticks: requests and bytes by direction, time from entry to completion (lock waits included),
 // time waiting for locks (the gate; in direct mode also a staging buffer, the page range of a write and a running flush), the longest
 // request; the disk's synchronize (flushes, their time, bitmap blocks written, those the
@@ -75,8 +90,15 @@ class NativeRamBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors(NativeRamBlock)
   IOLock *gate = nullptr;
   uint8_t *memory = nullptr;
-  uint64_t capacity = 0;
+  uint64_t capacity = 0;   // raw seed sectors, including when a GPT is presented
+  gpt::VirtualGPTLayout layout = {};
+  gpt::VirtualGPTMetadata *metadata = nullptr;
+  uint64_t gptWriteRejects = 0;  // protected by gate
+  uint64_t rawBlocks() const { return capacity; }
+  uint64_t presentedBlocks() const { return layout.mediaBlocks ? layout.mediaBlocks : rawBlocks(); }
+  void drainIO();
   bool online = false;
+  bool isOnline() const { return __atomic_load_n(&online, __ATOMIC_ACQUIRE); }
   RamSparseDisk sparse = {};
   // A disk above 2 GiB keeps only the nonzero pages of its seed (SeedDisk.h), in memory proportional to the content, and is served by the
   // direct (store-backed) path alone: it needs the persistent store open read-write, or its requests fail.
@@ -116,12 +138,13 @@ class NativeRamBlock : public IOBlockStorageDevice {
   struct StoreOps {
     bool cached = false;
     bool read(uint64_t b, uint32_t n, void *d) { __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED); return native_ufs_store_read(b, n, d); }
-    bool readv(const DirectRun *runs, unsigned count) {
-      if (!&native_ufs_store_readv || count > 1 + kDirectMaxExtra) {
+    // Keep the provider's run descriptors off directReadWrite's stack frame.
+    __attribute__((noinline)) bool readv(const DirectRun *runs, unsigned count) {
+      if (!RAMBLOCK_HAS(native_ufs_store_readv) || count > 1 + kReadExtra) {
         for (unsigned k = 0; k < count; ++k) if (!read(runs[k].block, runs[k].count, runs[k].dst)) return false;
         return true;
       }
-      NativeUfsStoreRun out[1 + kDirectMaxExtra];
+      NativeUfsStoreRun out[1 + kReadExtra];
       uint32_t blocks = 0;
       for (unsigned k = 0; k < count; ++k) { out[k] = {runs[k].block, runs[k].count, runs[k].dst}; blocks += runs[k].count; }
       __atomic_fetch_add(&native_data_persist_loaded, blocks, __ATOMIC_RELAXED);
@@ -167,7 +190,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     disk->flushArmed = false;
     const bool due = disk->unflushed;
     IOLockUnlock(disk->bitLock);
-    if (disk->online && due) disk->flushStore(true);
+    if (disk->isOnline() && due) disk->flushStore(true);
   }
   // bitLock held: start the idle timer once there is a write since the last flush and the timer is not already running.
   void armFlush() {
@@ -229,11 +252,15 @@ class NativeRamBlock : public IOBlockStorageDevice {
     bool operator()(uint64_t index, uint32_t count) {
       IOLockLock(disk->bitLock);
       const bool ok = disk->overlay.commitRun(store, index, count);
+      native_data_persist_present = disk->overlay.present;
       IOLockUnlock(disk->bitLock);
       return ok;
     }
   };
-  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
+  IOReturn directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual,
+                           uint64_t *waited, uint64_t bufferOffset);
+  IOReturn readSeed(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t bufferOffset);
+  IOReturn readGPT(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual, uint64_t *waited);
   void persistFailed() { overlay.active = false; native_data_persist_state = 5; __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED); }
 public:
   // Called once, before the Data volume is mounted (native_ram_block_volume_seed): open the store window, put the pages that
@@ -246,20 +273,41 @@ public:
   void attachStore() {
     if (!gate) return;
     IOLockLock(gate);
-    if (storeAttached) { IOLockUnlock(gate); return; }
+    if (!isOnline() || storeAttached) { IOLockUnlock(gate); return; }
     storeAttached = true;
-    unsigned mode = &native_ufs_store_mode ? native_ufs_store_mode() : 0;
-    if (mode && (sparse.pages || isBig) && &native_ufs_store_open && &native_ufs_store_read && &native_ufs_store_write &&
-        &native_ufs_store_sync && &native_ufs_store_gpt_check) {
-      uint64_t pages = (isBig ? big.bytes : sparse.bytes) / 4096, first = 0;
+    unsigned mode = RAMBLOCK_HAS(native_ufs_store_mode) ? native_ufs_store_mode() : 0;
+    if (mode && (sparse.pages || isBig) && RAMBLOCK_HAS(native_ufs_store_open) && RAMBLOCK_HAS(native_ufs_store_read) &&
+        RAMBLOCK_HAS(native_ufs_store_write) && RAMBLOCK_HAS(native_ufs_store_sync) && RAMBLOCK_HAS(native_ufs_store_gpt_check)) {
+      const uint64_t rawBytes = rawBlocks() * 512;
+      const uint64_t pages = rawBytes / persist::kBlock;
+      uint64_t first = 0;
       const char *why = "";
       native_data_persist_pages = pages;
-      native_data_persist_gpt = native_ufs_store_gpt_check();
-      if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
+      const bool checkWindow = metadata && mode == 2;
+      native_data_persist_gpt_window = 0xff;
+      native_data_persist_gpt_after = 0xff;
+      const unsigned before = native_ufs_store_gpt_check();
+      native_data_persist_gpt = before;
+      if (checkWindow && before != 1) {
+        native_data_persist_state = 4;
+        IOLog("NativeRamBlock: physical GPT check failed before store open (%u)\n", before);
+      } else if (!native_ufs_store_open(persist::windowBlocks(pages), &first, &why)) {
         native_data_persist_state = 4;
         IOLog("NativeRamBlock: persistent store refused: %s\n", why);
       } else {
         native_data_persist_first_lba = first;
+        // Validate the physical window before even an explicit reset can
+        // initialize its bitmap or header.
+        if (checkWindow) {
+          const unsigned window = native_ufs_store_gpt_check();
+          native_data_persist_gpt_window = window;
+          if (window != 1) {
+            native_data_persist_state = 4;
+            IOLog("NativeRamBlock: physical GPT check failed before overlay open (%u)\n", window);
+            IOLockUnlock(gate);
+            return;
+          }
+        }
         uint64_t bb = persist::bitmapBlocks(pages);
         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
@@ -288,7 +336,8 @@ public:
           struct Loader {
             NativeRamBlock *self;
             bool operator()(uint64_t i, const uint8_t *page) {
-              if (i >= self->sparse.bytes / 4096) return false;
+              // A large seed has no sparse page table for a read-only restore.
+              if (!self->sparse.pages || i >= self->sparse.bytes / 4096) return false;
               if (!self->sparse.pages[i]) {
                 uint8_t *fresh = static_cast<uint8_t *>(IOMallocZero(4096));
                 if (!fresh) return false;
@@ -311,7 +360,7 @@ public:
           }
         }
         // Direct and read-write: write back when the store offers cached writes and data-fua=1 does not ask for write through.
-        if (direct && overlay.active && !overlay.readOnly && &native_ufs_store_write_cached && !fuaRequested()) {
+        if (direct && overlay.active && !overlay.readOnly && RAMBLOCK_HAS(native_ufs_store_write_cached) && !fuaRequested()) {
           dirtyBytes = persist::bitmapBlocks(pages);
           dirtyBits = static_cast<uint8_t *>(IOMallocZero(dirtyBytes));
           flushCall = dirtyBits ? thread_call_allocate(flushTimer, this) : nullptr;
@@ -337,17 +386,18 @@ public:
           stageFree = (1u << stageCount) - 1;
         }
         native_data_persist_present = overlay.present;
+        // A reset may have written both the bitmap and header since the window check.
         native_data_persist_gpt_after = native_ufs_store_gpt_check();
       }
     }
     IOLockUnlock(gate);
   }
 
-  bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
+  bool available() const { return isOnline() && (memory || sparse.pages || isBig) && capacity; }
   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
     if(!gate || !base || !bytes || !hash)return false;
     IOLockLock(gate);bool ready=available();
-    if(ready){*base=(sparse.pages||isBig)?0:reinterpret_cast<uint64_t>(memory);*bytes=capacity*512;memcpy(hash,seedHash,32);}
+    if(ready){*base=(sparse.pages||isBig)?0:reinterpret_cast<uint64_t>(memory);*bytes=rawBlocks()*512;memcpy(hash,seedHash,32);}
     IOLockUnlock(gate);return ready;
   }
   bool start(IOService *) override;
@@ -362,14 +412,14 @@ public:
   char *getAdditionalDeviceInfoString() override { return const_cast<char *>("volatile storage; no persistent trust claim"); }
   IOReturn reportBlockSize(UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability(bool *value) override { *value = false; return kIOReturnSuccess; }
-  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = capacity - 1; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock(UInt64 *value) override { *value = presentedBlocks() - 1; return kIOReturnSuccess; }
   IOReturn reportMediaState(bool *present, bool *changed) override {
-    *present = online; if (changed) *changed = false; return kIOReturnSuccess;
+    *present = isOnline(); if (changed) *changed = false; return kIOReturnSuccess;
   }
   IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override {
-    if (!online) return kIOReturnNotReady;
+    if (!isOnline()) return kIOReturnNotReady;
     // Write through: every changed page is on the medium, with its bitmap bit, before its write completed (PersistOverlay.h).
     if (!writeBack) return kIOReturnSuccess;
     // Write back: the pages written so far, then their bitmap blocks. Barrier and full requests are both served as a full flush.
@@ -437,12 +487,32 @@ bool NativeRamBlock::start(IOService *provider)
   }else SHA256_Update(&context, memory, bytes);
   SHA256_Final(seedHash, &context);
   }
+#if XNU_TARGET_OS_OSX
+  // Only wrap an imported large packed APFS seed. Probe the seed before
+  // consulting the store: discovery of its volume is what triggers attachStore.
+  if (packedInput && isBig) {
+    uint32_t enabled = 1;
+    PE_parse_boot_argn("ramblock-gpt", &enabled, sizeof(enabled));
+    const uint8_t *superblock = big.find(0);
+    if (enabled && superblock && !memcmp(superblock + 32, "NXSB", 4) &&
+        ramU32(superblock + 36) == 4096 && ramU64(superblock + 40) == big.bytes / 4096) {
+      if (!gpt::makeLayout(rawBlocks(), layout)) return false;
+      metadata = static_cast<gpt::VirtualGPTMetadata *>(IOMallocZero(sizeof(*metadata)));
+      auto sha = [&context](const uint8_t *p, size_t n, uint8_t *out) {
+        SHA256_Init(&context);
+        SHA256_Update(&context, p, n);
+        SHA256_Final(out, &context);
+      };
+      if (!metadata || !gpt::buildMetadata(layout, seedHash, *metadata, sha)) return false;
+    }
+  }
+#endif
   // A packed seed was copied page by page into this disk's own memory and hashed from there: nothing reads the loader's
   // copy again. With boot-payload-release=1 its whole pages go back to the VM the way XNU returns loader memory, and the
   // range leaves the registry's /chosen/memory-map, so a second start finds no seed instead of freed memory.
   uint32_t release = 0;
   if (packedInput && !memory && PE_parse_boot_argn("boot-payload-release", &release, sizeof release) && release == 1 &&
-      ml_static_mfree_prepare && bytes <= INT32_MAX && ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
+      RAMBLOCK_HAS(ml_static_mfree_prepare) && bytes <= INT32_MAX && ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
     IODTFreeLoaderInfo("PackedRAMDisk", reinterpret_cast<void *>(physical), static_cast<int>(bytes));
     native_ram_block_seed_released = static_cast<uint32_t>(bytes >> 12);
   }
@@ -474,7 +544,7 @@ bool NativeRamBlock::start(IOService *provider)
   for (const auto &limit : kLimits) {
     if (OSNumber *number = OSNumber::withNumber(limit.value, 64)) { setProperty(limit.key, number); number->release(); }
   }
-  online = true;
+  __atomic_store_n(&online, true, __ATOMIC_RELEASE);
   native_ram_block_ready = 1;
   registerService();
   return true;
@@ -483,22 +553,39 @@ bool NativeRamBlock::start(IOService *provider)
 IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
     IOStorageAttributes *, IOStorageCompletion *completion)
 {
-  if (!buffer || !completion || !completion->action || !count || block >= capacity ||
-      count > capacity - block || buffer->getLength() < count * 512 ||
+  const uint64_t blocks = presentedBlocks();
+  if (!buffer || !completion || !completion->action || !count || block >= blocks ||
+      count > blocks - block || count > UINT64_MAX / 512 || buffer->getLength() < count * 512 ||
       (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) return kIOReturnBadArgument;
   if (!gate) return kIOReturnNotReady;
   const uint64_t bytes = count * 512;
   const uint64_t entered = mach_absolute_time();
   IOLockLock(gate);
   const uint64_t gated = mach_absolute_time();
-  if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
-  if (direct) {
-    ++inflight;
-    IOLockUnlock(gate);
-    uint64_t done = 0, waited = gated - entered;
-    const IOReturn result = directReadWrite(buffer, block * 512, bytes, &done, &waited);
-    const uint64_t spent = mach_absolute_time() - entered;
+  if (!isOnline()) { IOLockUnlock(gate); return kIOReturnNotReady; }
+  if (direct || isBig) {
     const bool out = buffer->getDirection() == kIODirectionOut;
+    uint64_t raw = block;
+    const bool mixed = metadata && !gpt::mapPayload(layout, block, count, raw);
+    // Reject the entire device request before taking a stage or writing any page.
+    if (out && mixed) {
+      if (++gptWriteRejects == 1)
+        IOLog("NativeRamBlock: rejected virtual GPT write at %llu (%llu sectors)\n", block, count);
+      IOLockUnlock(gate);
+      return kIOReturnNotWritable;
+    }
+    if (out && !direct) { IOLockUnlock(gate); return kIOReturnNotReady; }
+    // Early reads hold gate through the copy, so attachStore cannot switch
+    // backends mid-request. Direct requests pin both the backend and the GPT.
+    if (direct) {
+      ++inflight;
+      IOLockUnlock(gate);
+    }
+    uint64_t done = 0, waited = gated - entered;
+    const IOReturn result = mixed ? readGPT(buffer, block * 512, bytes, &done, &waited)
+                          : direct ? directReadWrite(buffer, raw * 512, bytes, &done, &waited, 0)
+                                   : readSeed(buffer, raw * 512, bytes, &done, 0);
+    const uint64_t spent = mach_absolute_time() - entered;
     __atomic_fetch_add(out ? &native_data_io_writes : &native_data_io_reads, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(out ? &native_data_io_write_bytes : &native_data_io_read_bytes, bytes, __ATOMIC_RELAXED);
     __atomic_fetch_add(out ? &native_data_io_write_ticks : &native_data_io_read_ticks, spent, __ATOMIC_RELAXED);
@@ -507,39 +594,15 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
     for (uint64_t seen = __atomic_load_n(&native_data_io_max_ticks, __ATOMIC_RELAXED); spent > seen &&
          !__atomic_compare_exchange_n(&native_data_io_max_ticks, &seen, spent, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
     if (result) __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
-    IOLockLock(gate);
-    if (!--inflight && !online) IOLockWakeup(gate, &inflight, false);
+    if (direct) {
+      IOLockLock(gate);
+      if (!--inflight && !isOnline()) IOLockWakeup(gate, &inflight, false);
+    }
     IOLockUnlock(gate);
     completion->action(completion->target, completion->parameter, result, done);
     return kIOReturnSuccess;
   }
   uint64_t actual;bool noMemory=false;
-  if(isBig && !direct) {
-    // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
-    // attaches the store) a disk this size is read from its seed alone; it has no volatile mode, so writes wait.
-    if(buffer->getDirection()==kIODirectionIn) {
-      struct SeedReadOps {
-        IOMemoryDescriptor *buffer;
-        uint64_t copy(uint64_t at,const void *p,uint64_t n){return buffer->writeBytes(at,p,n);}
-      } rops={buffer};
-      static const uint8_t zero[4096]={};
-      uint64_t done=0,offset=block*512;
-      while(done<bytes) {
-        uint64_t at=offset+done,index=at/4096,skip=at&4095,n=4096-skip;
-        if(n>bytes-done)n=bytes-done;
-        const uint8_t *page=big.find(index);
-        uint64_t got=rops.copy(done,(page?page:zero)+skip,n);
-        done+=got;if(got!=n)break;
-      }
-      __atomic_fetch_add(&native_ram_block_reads,1,__ATOMIC_RELAXED);
-      IOReturn early=done==bytes?kIOReturnSuccess:kIOReturnIOError;
-      if(early)__atomic_fetch_add(&native_ram_block_failures,1,__ATOMIC_RELAXED);
-      IOLockUnlock(gate);
-      completion->action(completion->target,completion->parameter,early,done);
-      return kIOReturnSuccess;
-    }
-    IOLockUnlock(gate);return kIOReturnNotReady;
-  }
   if(sparse.pages||isBig){
     struct Operations {
       IOMemoryDescriptor *buffer;
@@ -594,15 +657,55 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
   return kIOReturnSuccess;
 }
 
+// The store is not attached yet. APFS probes the immutable seed to discover the volume UUID.
+IOReturn NativeRamBlock::readSeed(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,
+                                  uint64_t *actual, uint64_t bufferOffset)
+{
+  static const uint8_t zero[4096] = {};
+  uint64_t done = 0;
+  while (done < bytes) {
+    const uint64_t at = offset + done, skip = at & 4095;
+    uint64_t n = 4096 - skip;
+    if (n > bytes - done) n = bytes - done;
+    const uint8_t *page = big.find(at / 4096);
+    const uint64_t got = buffer->writeBytes(bufferOffset + done, (page ? page : zero) + skip, n);
+    done += got;
+    if (got != n) break;
+  }
+  *actual = done;
+  return done == bytes ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+// One outer completion even if a copy or the payload read stops part way through.
+__attribute__((noinline))
+IOReturn NativeRamBlock::readGPT(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes,
+                                 uint64_t *actual, uint64_t *waited)
+{
+  while (*actual < bytes) {
+    gpt::VirtualGPTSegment seg;
+    if (!gpt::nextSegment(layout, *metadata, offset + *actual, bytes - *actual, seg)) return kIOReturnIOError;
+    uint64_t got = 0;
+    IOReturn result = kIOReturnSuccess;
+    if (seg.data) got = buffer->writeBytes(*actual, seg.data, seg.length);
+    else if (direct) result = directReadWrite(buffer, seg.rawOffset, seg.length, &got, waited, *actual);
+    else result = readSeed(buffer, seg.rawOffset, seg.length, &got, *actual);
+    *actual += got;
+    if (result != kIOReturnSuccess) return result;
+    if (got != seg.length) return kIOReturnIOError;
+  }
+  return kIOReturnSuccess;
+}
+
 // A direct-mode request, without the gate (see stagePool for what it locks). *waited gains the time spent waiting for locks.
 IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t offset, uint64_t bytes, uint64_t *actual,
-                                         uint64_t *waited)
+                                         uint64_t *waited, uint64_t bufferOffset)
 {
   struct BufferOps {
     IOMemoryDescriptor *buffer;
-    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(at, p, n); }
-    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(at, p, n); }
-  } bops = {buffer};
+    uint64_t base;
+    uint64_t read(uint64_t at, void *p, uint64_t n) { return buffer->readBytes(base + at, p, n); }
+    uint64_t copy(uint64_t at, const void *p, uint64_t n) { return buffer->writeBytes(base + at, p, n); }
+  } bops = {buffer, bufferOffset};
   const bool write = buffer->getDirection() == kIODirectionOut;
   const uint64_t first = offset / 4096, last = (offset + bytes - 1) / 4096;
   *actual = 0;
@@ -624,8 +727,11 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
       extra[extraCount++] = more;
     }
   }
-  *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
-                  : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
+  // A write or flush may have failed while this writer waited for the locks.
+  if (!write || !__atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) {
+    *actual = isBig ? directDiskIO(big, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit)
+                    : directDiskIO(sparse, overlay, store, buf, kStagePages, extra, extraCount, write, offset, bytes, bops, &storeError, commit);
+  }
   for (unsigned k = 0; k < extraCount; ++k) giveStage(extra[k]);
   if (storeError) {
     if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
@@ -635,7 +741,6 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
   if (write && *actual) {
     __atomic_fetch_add(&native_data_persist_writes, (*actual + 4095) / 4096, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
-    native_data_persist_present = overlay.present;
     // Write back: durable on the next synchronize, or on the idle timer.
     if (writeBack) { IOLockLock(bitLock); unflushed = true; armFlush(); IOLockUnlock(bitLock); }
   }
@@ -644,22 +749,27 @@ IOReturn NativeRamBlock::directReadWrite(IOMemoryDescriptor *buffer, uint64_t of
   return *actual == bytes ? kIOReturnSuccess : kIOReturnIOError;
 }
 
+void NativeRamBlock::drainIO()
+{
+  if (!gate) return;
+  IOLockLock(gate);
+  __atomic_store_n(&online, false, __ATOMIC_RELEASE);
+  while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
+  if (metadata) { IOFree(metadata, sizeof(*metadata)); metadata = nullptr; }
+  IOLockUnlock(gate);
+}
+
 void NativeRamBlock::stop(IOService *provider)
 {
+  drainIO();
   if (flushCall) thread_call_cancel_wait(flushCall);
-  // No new request starts; the direct requests still running finish first. Then what is still unflushed reaches the medium.
-  if (gate) {
-    IOLockLock(gate);
-    online = false;
-    while (inflight) IOLockSleep(gate, &inflight, THREAD_UNINT);
-    IOLockUnlock(gate);
-    if (bitLock && flushMutex && flushRw) flushStore(false);
-  }
+  if (bitLock && flushMutex && flushRw) flushStore(false);
   IOBlockStorageDevice::stop(provider);
 }
 
 void NativeRamBlock::free()
 {
+  drainIO();  // also handles a failed start before registration
   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }
   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
@@ -686,6 +796,7 @@ void NativeRamBlock::free()
   IOBlockStorageDevice::free();
 }
 
+#ifndef RAMBLOCK_HOST_TEST
 static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t size,
     uint64_t *seedBase,uint64_t *seedBytes,uint8_t seedDigest[32])
 {
@@ -772,3 +883,4 @@ extern "C" int native_ram_block_volume_seed(const char *uuid,dev_t *device,char 
   *base=0;*bytes=0;memset(digest,0,32);
   return selectVolumeSeed(uuid,device,path,size,base,bytes,digest);
 }
+#endif
