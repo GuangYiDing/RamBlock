@@ -22,7 +22,7 @@ struct SeedDisk {
 };
 
 // Nonzero pages of a validated packed seed (ramPackedLayout): the arrays' capacity.
-static bool seedCountNonzero(const uint8_t *p, uint64_t n, uint64_t *pages) {
+static inline bool seedCountNonzero(const uint8_t *p, uint64_t n, uint64_t *pages) {
   uint64_t size = 0, total = 0;
   if (!ramPackedLayout(p, n, &size)) return false;
   uint64_t count = ramU64(p + 24), cursor = 32 + count * 16;

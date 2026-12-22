@@ -54,11 +54,11 @@ int main() {
   seedIdentity(seed, ctx, Sha::init, Sha::update, Sha::fin, idA); seed.page[2][0] ^= 1; seedIdentity(seed, ctx, Sha::init, Sha::update, Sha::fin, idB); seed.page[2][0] ^= 1;
   assert(memcmp(idA, idB, 32)); seed.bytes += 4096; seedIdentity(seed, ctx, Sha::init, Sha::update, Sha::fin, idB); assert(memcmp(idA, idB, 32)); seed.bytes -= 4096;
   // The overlay on a medium of the full window size: header + bitmap for 16.7M pages stay small in memory (the bitmap is pages/8 bytes).
-  Medium m; std::vector<uint8_t> bits(bitmapBlocks(pages) * kBlock); uint8_t digest[32] = {7};
+  Medium m; std::vector<uint8_t> bits(bitmapBlocks(pages) * kBlock), stage(32 * kBlock); uint8_t digest[32] = {7};
   assert(bitmapBlocks(pages) == 512);
-  Overlay ov; assert(ov.open(m, pages, digest, false, bits.data(), true) == Open::Fresh && windowBlocks(pages) == 1 + 512 + pages);
+  Overlay ov; assert(ov.open(m, pages, digest, false, bits.data(), stage.data(), true) == Open::Fresh && windowBlocks(pages) == 1 + 512 + pages);
   std::map<uint64_t, std::vector<uint8_t>> oracle;        // page index -> content, for pages that differ from the seed
-  std::vector<uint8_t> io(200000), stage(32 * kBlock); bool storeError = false; srand(3);
+  std::vector<uint8_t> io(200000); bool storeError = false; srand(3);
   auto seedPage = [&](uint64_t i) { const uint8_t *p = seed.find(i); return p ? std::vector<uint8_t>(p, p + 4096) : std::vector<uint8_t>(4096, 0); };
   auto expect = [&](uint64_t byteAt, uint64_t len) { std::vector<uint8_t> out(len);
     for (uint64_t k = 0; k < len;) { uint64_t at = byteAt + k, i = at / 4096, n = std::min<uint64_t>(4096 - (at & 4095), len - k);

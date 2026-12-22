@@ -108,7 +108,8 @@ struct Disk {
     Store store{&medium, 0, false};
     uint8_t hash[32] = {1};
     if (wb) ov.dirty = dirty.data();
-    assert(ov.open(store, kPages, hash, false, bits.data(), true) == Open::Fresh);
+    std::vector<uint8_t> stage(kBlock);
+    assert(ov.open(store, kPages, hash, false, bits.data(), stage.data(), true) == Open::Fresh);
   }
   struct Commit {
     Disk *d; Store &s;
@@ -166,7 +167,8 @@ static void checkCrash(std::vector<uint8_t> &image) {
   std::vector<uint8_t> bits(bitmapBlocks(kPages) * kBlock);
   Overlay ov;
   uint8_t hash[32] = {1};
-  assert(ov.open(ops, kPages, hash, true, bits.data()) == Open::Resumed);
+  std::vector<uint8_t> stage(kBlock);
+  assert(ov.open(ops, kPages, hash, true, bits.data(), stage.data()) == Open::Resumed);
   for (uint64_t i = 0; i < kPages; ++i) {
     if (!ov.has(i)) continue;
     const uint8_t *page = &image[pageBlock(kPages, i) * kBlock];
@@ -276,7 +278,8 @@ static void run(bool writeBack) {
   std::vector<uint8_t> bits(bitmapBlocks(kPages) * kBlock);
   Overlay ov;
   uint8_t hash[32] = {1};
-  assert(ov.open(ops, kPages, hash, true, bits.data()) == Open::Resumed);
+  std::vector<uint8_t> stage(kBlock);
+  assert(ov.open(ops, kPages, hash, true, bits.data(), stage.data()) == Open::Resumed);
   for (unsigned w = 0; w < kWriters; ++w)
     for (unsigned k = 0; k < kOwn; ++k) {
       if (!own[w][k]) continue;

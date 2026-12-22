@@ -87,15 +87,16 @@ struct Overlay {
   // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise a window without this seed's
   // overlay is initialised only with `reset` (bitmap first, header last, so a tear leaves no valid header), and kept as it is
   // without (Kept). `reset` also drops this seed's own overlay.
-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false)
+  // scratch is one caller-owned block, separate from bits, needed only for the duration of open.
+  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits,
+                                  uint8_t scratch[kBlock], bool reset = false)
   {
     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
     uint64_t bb = bitmapBlocks (pages);
     dirtyBlocks = 0;
     if (dirty) memset (dirty, 0, bb);
-    uint8_t block[kBlock];
-    if (!pages || !ops.read (0, 1, block)) return Open::Failed;
-    header = checkHeader (block, pages, seed, &generation);
+    if (!pages || !scratch || !ops.read (0, 1, scratch)) return Open::Failed;
+    header = checkHeader (scratch, pages, seed, &generation);
     if (header == 0 && reset && !ro) header = 3;   // the caller asked to start over: handled like a stale overlay
     if (header == 0) {
       for (uint64_t b = 0; b < bb; ++b) if (!ops.read (1 + b, 1, bitmap + b * kBlock)) return Open::Failed;
@@ -114,8 +115,8 @@ struct Overlay {
     if (!ops.write (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
     if (!ops.sync ()) return Open::Failed;
     generation = (header == 3 || header == 2) ? generation + 1 : 1;
-    encodeHeader (block, pages, seed, generation);
-    if (!ops.write (0, 1, block) || !ops.sync ()) return Open::Failed;
+    encodeHeader (scratch, pages, seed, generation);
+    if (!ops.write (0, 1, scratch) || !ops.sync ()) return Open::Failed;
     active = true;
     return Open::Fresh;
   }
