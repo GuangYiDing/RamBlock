@@ -18,6 +18,9 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+#if XNU_TARGET_OS_OSX
+#include "StorageProtocol.h"
+#endif
 #include "SparseDisk.h"
 #include "PersistOverlay.h"
 #include "DirectDisk.h"
@@ -457,6 +460,9 @@ bool NativeRamBlock::start(IOService *provider)
   }
   OSSafeReleaseNULL(medium);
   OSSafeReleaseNULL(characteristics);
+#if XNU_TARGET_OS_OSX
+  ramBlockPublishProtocol(this, isBig);
+#endif
   // Transfer limits for IOBlockStorageDriver, which otherwise splits every request into 256 blocks (128 KiB): each piece pays the
   // storage stack, the gate and a store command of its own. This device copies through its stage buffers and never DMAs from the
   // caller's memory, so 4 MiB requests in any number of segments are fine; the store still sees runs of at most kStagePages pages.

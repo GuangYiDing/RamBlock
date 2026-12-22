@@ -9,6 +9,10 @@ Type`), which XNU reads through DKIOCISSOLIDSTATE for its I/O throttle periods,
 read-ahead and page-in cluster sizes, and the swap thresholds when the swap
 files live on it.
 
+On macOS, packed Data disks larger than 2 GiB require a UFS store for writes.
+They report `UFS` and `Internal` in `Protocol Characteristics` before registration,
+so Disk Arbitration can identify the internal disk during APFS discovery.
+
 Build and interface details: [documentation](https://unixnu.com/drivers/ram-block). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
 
 ## Direct mode
