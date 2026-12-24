@@ -45,7 +45,7 @@ int main() {
   uint8_t digest[32] = {9};
   Medium m(windowBlocks(pages));
   std::vector<uint8_t> bits(bitmapBlocks(pages) * kBlock), stage(8 * kBlock);
-  Overlay ov; assert(ov.open(m, pages, digest, false, bits.data(), true) == Open::Fresh);
+  Overlay ov; assert(ov.open(m, pages, digest, false, bits.data(), stage.data(), true) == Open::Fresh);
   bool storeError = false;
   std::vector<uint8_t> io(300 * 1024);
   for (int op = 0; op < 4000; ++op) {
@@ -70,7 +70,7 @@ int main() {
     assert(directDiskIO(seed, ov, m, stage.data(), 8, false, at, n, b, &storeError) == n && !memcmp(io.data(), &oracle[at], n));
   }
   // The bitmap on the medium alone reproduces the disk: reopen read-only on a fresh seed copy.
-  { Overlay r; std::vector<uint8_t> b2(bits.size()); assert(r.open(m, pages, digest, true, b2.data()) == Open::Resumed && r.present == ov.present);
+  { Overlay r; std::vector<uint8_t> b2(bits.size()); assert(r.open(m, pages, digest, true, b2.data(), stage.data()) == Open::Resumed && r.present == ov.present);
     for (uint64_t at = 0; at < seed.bytes; at += 70000) { uint64_t n = seed.bytes - at < 70000 ? seed.bytes - at : 70000; Buffer b{io};
       bool e; r.readOnly = false; assert(directDiskIO(seed, r, m, stage.data(), 8, false, at, n, b, &e) == n && !memcmp(io.data(), &oracle[at], n)); } }
   // Refusals: a failing store write is reported and nothing is counted; a short copy is not a store error; read-only refuses writes.
@@ -89,7 +89,7 @@ int main() {
   {
     VMedium v(windowBlocks(pages));
     std::vector<uint8_t> vbits(bitmapBlocks(pages) * kBlock);
-    Overlay vo; assert(vo.open(v, pages, digest, false, vbits.data(), true) == Open::Fresh);
+    Overlay vo; assert(vo.open(v, pages, digest, false, vbits.data(), stage.data(), true) == Open::Fresh);
     std::vector<uint8_t> extraStore(3 * 8 * kBlock);
     uint8_t *extra[3] = {extraStore.data(), extraStore.data() + 8 * kBlock, extraStore.data() + 16 * kBlock};
     std::vector<uint8_t> vor(seedCopy);

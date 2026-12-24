@@ -57,7 +57,7 @@ int main() {
   Medium m(windowBlocks(kPages));
   std::vector<uint8_t> bits(bitmapBlocks(kPages) * kBlock), dirty(bitmapBlocks(kPages)), stage(8 * kBlock), io(8 * kBlock);
   Overlay ov; ov.dirty = dirty.data();
-  assert(ov.open(m, kPages, digest, false, bits.data(), true) == Open::Fresh && ov.dirtyBlocks == 0);
+  assert(ov.open(m, kPages, digest, false, bits.data(), stage.data(), true) == Open::Fresh && ov.dirtyBlocks == 0);
   m.sync();
   // current: the tag a read returns now; flushed: the tag as of the last completed flush (0 = seed). Tags only grow.
   std::vector<uint32_t> current(kPages, 0), flushed(kPages, 0);
@@ -88,7 +88,7 @@ int main() {
     } else if (what < 100) {                              // power loss, reboot, check, carry on from what the medium holds
       m.powerLoss(); ++losses;
       Overlay r; std::vector<uint8_t> b2(bits.size());
-      assert(r.open(m, kPages, digest, true, b2.data()) == Open::Resumed);
+      assert(r.open(m, kPages, digest, true, b2.data(), stage.data()) == Open::Resumed);
       for (uint64_t i = 0; i < kPages; ++i) {
         if (r.has(i)) {
           uint8_t page[4096]; m.read(pageBlock(kPages, i), 1, page);
@@ -104,7 +104,7 @@ int main() {
       flushed = current;
       for (auto &w : written) w.clear();
       ov = Overlay(); ov.dirty = dirty.data();
-      assert(ov.open(m, kPages, digest, false, bits.data()) == Open::Resumed && ov.dirtyBlocks == 0);
+      assert(ov.open(m, kPages, digest, false, bits.data(), stage.data()) == Open::Resumed && ov.dirtyBlocks == 0);
       stopped = false;
       // Reads through the reopened overlay agree with the check.
       for (int k = 0; k < 50; ++k) { uint64_t i = pickPage(); Buffer buf{io}; bool err = false;
@@ -114,11 +114,11 @@ int main() {
   assert(losses > 100 && flushes > 1000 && failedFlushes > 10);
   // Write through is unchanged: without `dirty` every write puts its bits on the medium at once, with no flush.
   { Medium t(windowBlocks(kPages)); std::vector<uint8_t> b(bits.size()); Overlay w;
-    assert(w.open(t, kPages, digest, false, b.data(), true) == Open::Fresh); t.sync();
+    assert(w.open(t, kPages, digest, false, b.data(), stage.data(), true) == Open::Fresh); t.sync();
     for (int b2 = 0; b2 < 4096; b2 += 4) { uint32_t v = 7; memcpy(&io[b2], &v, 4); }
     assert(w.writePage(t, 32800, io.data()) && w.dirtyBlocks == 0);
     t.sync(); Overlay r; std::vector<uint8_t> b3(bits.size());
-    assert(r.open(t, kPages, digest, true, b3.data()) == Open::Resumed && r.has(32800) && r.present == 1); }
+    assert(r.open(t, kPages, digest, true, b3.data(), stage.data()) == Open::Resumed && r.has(32800) && r.present == 1); }
   printf("PASS: write back: %u flushes, %u failed flushes, %u power losses; no bit without its page, nothing flushed lost\n",
          flushes, failedFlushes, losses);
   return 0;
